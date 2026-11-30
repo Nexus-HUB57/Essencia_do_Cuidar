@@ -108,10 +108,10 @@ jobs:
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           NETLIFY_AUTH_TOKEN: ${{ secrets.TOKEN_NETFLY }}
-          # CORS do backend: os DOIS domínios Netlify servem o app (o site
-          # alternativo ecuidar é o canônico enquanto o PAT da conta dona de
-          # essenciadocuidar não estiver configurado). NÃO deixar só um.
-          FRONTEND_URL: "https://ecuidar.netlify.app,https://essenciadocuidar.netlify.app"
+          # CORS do backend: produção oficial (essencia-do-cuidar, com
+          # hífens) + os sites antigos (ecuidar/essenciadocuidar) que ainda
+          # servem o app. NÃO deixar só um.
+          FRONTEND_URL: "https://essencia-do-cuidar.netlify.app,https://ecuidar.netlify.app,https://essenciadocuidar.netlify.app"
           BACKEND_URL: https://essencia-backend-o2mw.onrender.com
         run: |
           args=()

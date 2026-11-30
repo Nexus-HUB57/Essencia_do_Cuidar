@@ -701,9 +701,20 @@ IFS=',' read -ra ORIGENS <<< "$FRONTEND_URL"
 for origem in "${ORIGENS[@]}"; do
   origem="$(echo "$origem" | tr -d '[:space:]')"
   [ -z "$origem" ] && continue
-  hdr=$(curl -sI -m 25 -H "Origin: $origem" "${HEALTH_URL}" \
-        | grep -i "^access-control-allow-origin:" | tr -d '\r' | head -1 \
-        | cut -d: -f2- | sed 's/^ *//')
+  hdr=""
+  # Instâncias free do Render respondem 502/504 por alguns segundos após o
+  # deploy (spin-up/spin-down). Sem retry, um 502 transitório vira falso
+  # negativo de CORS (aconteceu no run #45 do Deploy E2E).
+  for tentativa in 1 2 3; do
+    hdr=$(curl -sI -m 25 -H "Origin: $origem" "${HEALTH_URL}" \
+          | grep -i "^access-control-allow-origin:" | tr -d '\r' | head -1 \
+          | cut -d: -f2- | sed 's/^ *//')
+    if echo "$hdr" | grep -qi "$(echo "$origem" | sed 's|https://||')"; then
+      break
+    fi
+    warn "CORS não confirmado para $origem (tentativa $tentativa/3) — aguardando a instância free estabilizar…"
+    sleep 12
+  done
   if echo "$hdr" | grep -qi "$(echo "$origem" | sed 's|https://||')"; then
     ok "CORS liberado para $origem"
     cors_ok=$((cors_ok+1))

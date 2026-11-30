@@ -33,10 +33,11 @@ GREEN="\033[0;32m"; RED="\033[0;31m"; YELLOW="\033[1;33m"; DIM="\033[2m"; NC="\0
 SKIP_BACKEND=0
 SKIP_FRONTEND=0
 DRY_RUN=0
-# Allowlist de CORS do backend — os dois domínios da conta Netlify servem o app.
-FRONTEND_URL="${FRONTEND_URL:-https://ecuidar.netlify.app,https://essenciadocuidar.netlify.app}"
-# Domínio usado nas verificações (o canônico é o "ecuidar").
-SITE_URL="${SITE_URL:-https://ecuidar.netlify.app}"
+# Allowlist de CORS do backend — produção oficial + os sites antigos que
+# ainda servem o app (mesma lista declarada no render.yaml).
+FRONTEND_URL="${FRONTEND_URL:-https://essencia-do-cuidar.netlify.app,https://ecuidar.netlify.app,https://essenciadocuidar.netlify.app}"
+# Domínio usado nas verificações (o canônico é a produção oficial).
+SITE_URL="${SITE_URL:-https://essencia-do-cuidar.netlify.app}"
 BACKEND_URL="${BACKEND_URL:-https://essencia-backend-o2mw.onrender.com}"
 
 step() { echo -e "${YELLOW}▶ $*${NC}"; }
