@@ -1,8 +1,9 @@
 name: Diagnóstico Netlify
 
 # Run rápido (sem build): identifica qual e-mail/conta está nos secrets
-# Netlify, para o usuário saber em qual conta criar o Personal Access Token.
-# Imprime SOMENTE e-mails e tamanhos — senha/token nunca aparecem no log.
+# Netlify, lista os sites de cada conta e testa a permissão de ESCRITA
+# (deploy) — para saber exatamente onde criar o token Full access.
+# Imprime SOMENTE e-mails, códigos HTTP e mensagens — token nunca no log.
 
 on:
   workflow_dispatch:
@@ -12,7 +13,7 @@ jobs:
     name: E-mails nos secrets
     runs-on: ubuntu-latest
     steps:
-      - name: Extrai e-mails (sem expor credenciais)
+      - name: Extrai e-mails e testa permissão de deploy (sem expor credenciais)
         env:
           NETLIFY_A: ${{ secrets.CREDENCIAIS_NETFLY }}
           NETLIFY_B: ${{ secrets.TOKEN_NETFLY }}
@@ -31,5 +32,62 @@ jobs:
           }
           dump "CREDENCIAIS_NETFLY" "$NETLIFY_A"
           dump "TOKEN_NETFLY" "$NETLIFY_B"
-          # O teste de token (resgate + /user + /sites) fica no
-          # scripts/netlify-publish.sh, executado pelo workflow Deploy Netlify.
+          echo ""
+
+          # Autentica o token, lista os sites (com o DONO de cada um) e
+          # testa a permissão de escrita com um draft de deploy vazio.
+          probe() {
+            local name="$1" tok="$2" who site_code site_id wr wr_msg dep_id del
+            [ -n "$tok" ] || { echo "$name: nenhum token no formato nfp… para testar"; return 0; }
+            who=$(curl -s -m 20 -o /tmp/u.json -w '%{http_code}' \
+              -H "Authorization: Bearer $tok" \
+              "https://api.netlify.com/api/v1/user")
+            if [ "$who" != "200" ]; then
+              echo "$name: token NÃO autentica (GET /user -> HTTP $who)"
+              return 0
+            fi
+            echo "$name: autentica como $(jq -r '.email // "?"' /tmp/u.json)"
+            site_code=$(curl -s -m 20 -o /tmp/s.json -w '%{http_code}' \
+              -H "Authorization: Bearer $tok" \
+              "https://api.netlify.com/api/v1/sites")
+            if [ "$site_code" != "200" ]; then
+              echo "$name: GET /sites -> HTTP $site_code"
+              return 0
+            fi
+            echo "$name: sites visíveis na conta (com o dono de cada um):"
+            jq -r '.[] | "  - \(.name) id=\(.id) | dono=\(.account_name // "?") (\(.account_type // "?"))"' /tmp/s.json
+            site_id=$(jq -r '[.[] | select((.name // "") | test("essenciadocuidar|ecuidar"))][0].id // ""' /tmp/s.json)
+            if [ -z "$site_id" ]; then
+              echo "$name: nenhum site essenciadocuidar/ecuidar nesta conta"
+              return 0
+            fi
+            # Teste de ESCRITA: draft de deploy vazio.
+            # 403 = sem permissão de deploy | 201 = tem permissão (draft criado e descartado)
+            # 400/422 = tem permissão; só o payload vazio foi rejeitado
+            wr=$(curl -s -m 20 -o /tmp/w.json -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $tok" -H "Content-Type: application/json" \
+              -d '{"files":{}}' \
+              "https://api.netlify.com/api/v1/sites/$site_id/deploys")
+            wr_msg=$(jq -r '.message // empty' /tmp/w.json 2>/dev/null || true)
+            if [ "$wr" = "201" ]; then
+              dep_id=$(jq -r '.id // empty' /tmp/w.json)
+              if [ -n "$dep_id" ]; then
+                del=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -X DELETE \
+                  -H "Authorization: Bearer $tok" \
+                  "https://api.netlify.com/api/v1/deploys/$dep_id")
+                echo "$name: TESTE DE ESCRITA -> HTTP 201 — token TEM permissão de deploy (draft $dep_id descartado, HTTP $del)"
+              else
+                echo "$name: TESTE DE ESCRITA -> HTTP 201 — token TEM permissão de deploy"
+              fi
+            elif [ "$wr" = "403" ]; then
+              echo "$name: TESTE DE ESCRITA -> HTTP 403 — token NÃO tem permissão de deploy | mensagem: ${wr_msg:-?}"
+              echo "  → Na conta $(jq -r '.email // "?"' /tmp/u.json): app.netlify.com → User settings → Applications → New access token → Full access, e atualizar o secret."
+            else
+              echo "$name: TESTE DE ESCRITA -> HTTP $wr | mensagem: ${wr_msg:-?} (400/422 = autenticação OK, permissão presente)"
+            fi
+          }
+
+          TOK_A=$(printf '%s' "$NETLIFY_A" | grep -oE 'nfp[A-Za-z0-9_-]{37,}' | head -1 | cut -c1-40)
+          probe "CREDENCIAIS_NETFLY" "$TOK_A"
+          echo ""
+          probe "TOKEN_NETFLY" "$NETLIFY_B"
