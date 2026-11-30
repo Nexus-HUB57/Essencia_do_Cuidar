@@ -56,9 +56,9 @@ jobs:
             fi
             echo "$name: sites visíveis na conta (com o dono de cada um):"
             jq -r '.[] | "  - \(.name) id=\(.id) | dono=\(.account_name // "?") (\(.account_type // "?"))"' /tmp/s.json
-            site_id=$(jq -r '[.[] | select((.name // "") | test("essenciadocuidar|ecuidar"))][0].id // ""' /tmp/s.json)
+            site_id=$(jq -r '[.[] | select((.name // "") | test("essencia-?do-?cuidar|essenciadocuidar|ecuidar"))][0].id // ""' /tmp/s.json)
             if [ -z "$site_id" ]; then
-              echo "$name: nenhum site essenciadocuidar/ecuidar nesta conta"
+              echo "$name: nenhum site essencia-do-cuidar/essenciadocuidar/ecuidar nesta conta"
               return 0
             fi
             # Teste de ESCRITA: draft de deploy vazio.

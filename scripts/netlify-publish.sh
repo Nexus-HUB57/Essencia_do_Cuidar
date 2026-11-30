@@ -10,10 +10,10 @@
 # O que faz:
 #   1. Sanitiza os tokens (quebras de linha, aspas, JSON embrulhado);
 #   2. Identifica a conta de cada token (GET /user) e lista os sites;
-#   3. Seleciona o site alvo: preferencial essenciadocuidar; alternativa
-#      ecuidar (mesmo repositório/app, na conta do próprio token) — usada
-#      enquanto o PAT da conta dona de essenciadocuidar não estiver
-#      configurado;
+#   3. Seleciona o site alvo: PRODUÇÃO oficial essencia-do-cuidar
+#      (https://essencia-do-cuidar.netlify.app, COM hífens) e, como
+#      alternativas, essenciadocuidar (sem hífens) e ecuidar (beta,
+#      mesmo repositório/app);
 #   4. Publica --prod --site <id> via netlify-cli;
 #   5. Falha RUIDOSAMENTE com mensagem acionável se não publicar.
 #
@@ -128,9 +128,10 @@ try:
             s.get('custom_domain') or '',
             ' '.join(s.get('domain_aliases') or []),
         ])
-    # Prioridade: produção (essenciadocuidar); alternativa: ecuidar (mesmo app)
+    # Prioridade: produção oficial (essencia-do-cuidar, com hífens);
+    # depois essenciadocuidar (sem hífens) e ecuidar (beta, mesmo app)
     achado = ''
-    for pref in ('essenciadocuidar', 'ecuidar'):
+    for pref in ('essencia-do-cuidar', 'essenciadocuidar', 'ecuidar'):
         for s in sites:
             if pref in blob(s):
                 achado = s['id'] + '|' + pref
@@ -147,21 +148,21 @@ PY
   if [ -n "$SITE_ID" ]; then
     USADO="$TSAN"
     if [ "$SITE_NOME" = "ecuidar" ]; then
-      echo "site-id selecionado: $SITE_ID (ALTERNATIVO ecuidar — mesmo app/repositório; essenciadocuidar não está nesta conta)"
+      echo "site-id selecionado: $SITE_ID (ALTERNATIVO ecuidar — beta; sites oficiais não estão nesta conta)"
     else
-      echo "site-id selecionado: $SITE_ID (produção essenciadocuidar)"
+      echo "site-id selecionado: $SITE_ID (PRODUÇÃO: $SITE_NOME)"
     fi
     break
   fi
-  echo "Secret $i: autentica, mas a conta não tem os sites essenciadocuidar/ecuidar — testando próximo secret"
+  echo "Secret $i: autentica, mas a conta não tem os sites essencia-do-cuidar/essenciadocuidar/ecuidar — testando próximo secret"
 done
 
 if [ -z "$USADO" ]; then
-  echo "::error::Nenhum secret Netlify utilizável. O token precisa ter PERMISSÃO DE DEPLOY (Full access/clássico) e acesso ao site essenciadocuidar.netlify.app ou ecuidar.netlify.app (veja 'conta:' e 'Sites na conta' acima). Contas vistas:${CONTAS}"
+  echo "::error::Nenhum secret Netlify utilizável. O token precisa ter PERMISSÃO DE DEPLOY (Full access/clássico) e acesso ao site essencia-do-cuidar.netlify.app (produção), essenciadocuidar.netlify.app ou ecuidar.netlify.app (beta) (veja 'conta:' e 'Sites na conta' acima). Contas vistas:${CONTAS}"
   exit 1
 fi
 if [ -z "$SITE_ID" ]; then
-  echo "::error::O token autentica como '${CONTA:-?}', que NÃO possui o site essenciadocuidar. Crie o Personal Access Token na conta dona do site (app.netlify.com → equipe que mostra o site essenciadocuidar → User settings → Applications → New access token) e atualize o secret TOKEN_NETFLY."
+  echo "::error::O token autentica como '${CONTA:-?}', que NÃO possui os sites essencia-do-cuidar/essenciadocuidar/ecuidar. Crie o Personal Access Token na conta dona (app.netlify.com → equipe que mostra o site essencia-do-cuidar → User settings → Applications → New access token) e atualize o secret TOKEN_NETFLY."
   exit 1
 fi
 
