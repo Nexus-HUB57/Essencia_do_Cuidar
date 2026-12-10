@@ -1,3 +1,57 @@
+## [1.5.0] — 2026-12-10 — Cadastro não finaliza: o 502 do Render hibernado
+
+### Corrigido — "Criar conta" devolvia 502
+
+- **O cadastro não concluía.** O POST de criação de conta era o primeiro a
+  chegar depois de um período sem tráfego e recebia 502 na hora. Medição em
+  dez/2026: **~58% das chamadas ao backend devolvem 502** — o serviço do
+  Render oscilava entre 200 e 502 a cada poucos segundos.
+- **Causa**: o backend roda no plano free do Render, que hiberna a instância
+  depois de ~15 min sem tráfego. Com a instância dormente, o Render
+  responde 502 (`x-render-routing: no-deploy`) enquanto acorda o processo —
+  o pedido que deu o gatilho é perdido.
+- **Novo — edge function de proxy com retry**
+  (`frontend/netlify/edge-functions/api-proxy.ts`): encaminha o pedido ao
+  backend e, em 502/503/504, insiste até 5 vezes (esperas de
+  0/1,5/3/6/10s). Cada tentativa reforça o pedido de acordar a instância.
+  Com ~58% de falha por tentativa, 5 tentativas deixam a chance de erro em
+  ~2%. As edge functions rodam ANTES dos redirects do netlify.toml, então
+  este proxy substitui o redirect simples de `/api/*`.
+- **Novo — keep-alive na Netlify** (`frontend/netlify/functions/keep-alive.ts`):
+  ping de 5 em 5 minutos no `/api/health` do backend. O keep-alive que
+  existia rodava no GitHub Actions com cron `*/10`, mas o GitHub entrega
+  esses jobs com **8 a 13 horas** de atraso (medido: 35 execuções em 4
+  dias, em vez de 576) — ou seja, a instância passava quase o tempo todo
+  dormindo. O agendador da Netlify é pontual e Scheduled Functions existem
+  em todos os planos.
+- **Novo — `scripts/test-edge-proxy.mjs`**: 19 asserções sobre a edge
+  function (pass-through, retry, erro do app sem retry, corpo/método/
+  query string, exaustão de tentativas e um teste contra o backend real).
+  O teste encontrou um bug real na primeira versão: o corpo da resposta era
+  lido duas vezes no caminho de retry ("Body is unusable") — exatamente o
+  caminho que roda quando o backend está hibernado.
+- **Mensagens de erro traduzidas por status HTTP**: o formulário mostrava
+  "Request failed with status code 502" (texto cru do axios, em inglês).
+  Agora há uma seção `errors` nos três idiomas com mensagem para rede,
+  timeout, 502/503/504, 500, 401, 403, 404 e 429.
+- **Timeout do axios: 15s → 30s.** Com 15s o timeout cortava antes do retry
+  da edge function, e o usuário via "timeout" em vez da resposta.
+
+### Corrigido — Alvo de deploy obsoleto no repositório
+
+- `.netlify/state.json` (raiz e `frontend/`) apontavam para sites que já não
+  existiam na conta do token ("Project not found"). Agora apontam para o
+  site oficial, `essencia-do-cuidar` (3a06f376).
+
+### Verificado
+
+- `scripts/test-edge-proxy.mjs` — 19/19 (inclui cadastro real no backend)
+- `scripts/signup-flow-check.py` — jornada de cadastro no navegador: 15/15
+- vitest 224 testes / 19 arquivos · `tsc --noEmit` 0 erros · `vite build` OK
+- `backend/tests/i18n-dicionario.test.js` — 6/6 com a nova seção `errors`
+
+---
+
 # Changelog
 
 Histórico das mudanças do projeto `Essência do Cuidar`.
