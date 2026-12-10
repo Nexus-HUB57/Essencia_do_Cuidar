@@ -656,5 +656,16 @@
     "statusCancelado": "Cancelado",
     "precoValor": "R$ {{valor}}",
     "semCatalogo": "Ainda não há plantões publicados — volte em breve."
+  },
+  "errors": {
+    "network": "Sem conexão com o servidor. Verifique sua internet e tente novamente.",
+    "timeout": "O servidor demorou demais para responder. Tente novamente.",
+    "serverUnavailable": "O servidor está acordando (plano gratuito). Aguarde alguns segundos e tente novamente.",
+    "serverError": "Erro no servidor. Já avisamos nossa equipe — tente novamente em instantes.",
+    "unauthorized": "Sua sessão expirou. Entre novamente.",
+    "forbidden": "Você não tem permissão para esta ação.",
+    "notFound": "Não encontramos o que você procura.",
+    "tooManyRequests": "Muitas requisições. Aguarde um instante e tente novamente.",
+    "unexpected": "Algo deu errado. Tente novamente."
   }
 }

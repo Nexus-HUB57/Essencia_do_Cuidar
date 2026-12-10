@@ -656,5 +656,16 @@
     "statusCancelado": "Cancelled",
     "precoValor": "R$ {{valor}}",
     "semCatalogo": "No shifts published yet — please check back soon."
+  },
+  "errors": {
+    "network": "No connection to the server. Check your internet and try again.",
+    "timeout": "The server took too long to respond. Please try again.",
+    "serverUnavailable": "The server is waking up (free plan). Wait a few seconds and try again.",
+    "serverError": "Server error. We have alerted our team — please try again in a moment.",
+    "unauthorized": "Your session expired. Please sign in again.",
+    "forbidden": "You do not have permission for this action.",
+    "notFound": "We could not find what you were looking for.",
+    "tooManyRequests": "Too many requests. Wait a moment and try again.",
+    "unexpected": "Something went wrong. Please try again."
   }
 }
