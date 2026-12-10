@@ -32,6 +32,9 @@
 #      Se o token faltar ou for inválido, o erro aparece na hora.
 #   3. Todo deploy passa a rodar em `netlify deploy` de verdade (o binário
 #      global instalado pelo próprio workflow), sem alterar o resultado.
+#   4. Resolve o site alvo pela API: honra o --site recebido nos argumentos
+#      (validando que o token o enxerga) ou, sem --site, escolhe pelo nome
+#      na prioridade essencia-do-cuidar → essenciadocuidar → ecuidar.
 #
 # COMO É INSTALADO
 #
@@ -40,6 +43,11 @@
 # do workflow prefere o binário local — por isso o guard entra em ação
 # sem precisar mexer no workflow (que exige permissão de escrita em
 # .github/workflows/).
+#
+# COMO É ATUALIZADO
+#
+# É só commitar: o `npm ci` dos workflows roda o postinstall e reinstala
+# o guard com a versão nova.
 #
 # O QUE AINDA PRECISA SER FEITO (pelo dono do repo)
 #
@@ -52,8 +60,9 @@
 
 set -uo pipefail
 
-SITE_ID="7ba263f5-b5db-4874-8c0e-bc487a31c6d1"
-SITE_NAME="ecuidar"
+SITE_ID="3a06f376-a224-4006-af6e-885b7db160e7"   # essencia-do-cuidar (produção oficial, com hífens)
+SITE_NAME="essencia-do-cuidar"
+ALVO_NOMES="essencia-do-cuidar essenciadocuidar ecuidar"
 
 install_mode() {
   local self="$1"
@@ -181,20 +190,38 @@ if [ -z "$netlify_bin" ]; then
 fi
 
 # ─────────────────────────────────────────────────────────────────────────
-# Resolve o site alvo pela API (e corrige o siteId obsoleto sozinho).
+# Resolve o site alvo pela API.
 #
-# O "Project not found" do CLI vinha do siteId guardado no
-# .netlify/state.json: ele apontava para um site que a conta do token não
-# enxerga (site recriado ou token de outra conta). Em vez de depender do
-# arquivo, consultamos a API: /api/v1/user mostra com quem estamos
-# autenticados e /api/v1/sites lista os sites dessa conta.
-#
-# Se o siteId configurado não estiver na lista, procuramos pelo nome
-# (ecuidar) e usamos o id encontrado — assim o deploy se corrige sozinho.
+# Regras (nesta ordem):
+#   1. Se os argumentos trouxerem --site <id> (o scripts/netlify-publish.sh
+#      sempre passa), esse é o alvo: basta o token conseguir VÊ-lo
+#      (GET /api/v1/sites/<id> → HTTP 200). Antes o guard usava um id
+#      hardcoded (ecuidar) e RECUSAVA publicar em contas que só têm o site
+#      oficial — foi o motivo de o run #150 não ter publicado.
+#   2. Sem --site, escolhe pelo nome na ordem de prioridade:
+#      essencia-do-cuidar (produção oficial, com hífens) →
+#      essenciadocuidar (sem hífens) → ecuidar (beta).
+# O siteId antigo do .netlify/state.json nunca é usado como fonte — ele
+# apontava para um site que a conta do token não enxerga e causava o
+# "Project not found" do CLI.
 # ─────────────────────────────────────────────────────────────────────────
+
+extraia_site_args() {
+  # Imprime o id passado via --site <id> ou --site=<id>, se houver.
+  local prev="" a
+  for a in "$@"; do
+    if [ "$prev" = "--site" ]; then printf '%s\n' "$a"; return 0; fi
+    case "$a" in
+      --site=*) printf '%s\n' "${a#--site=}"; return 0 ;;
+    esac
+    prev="$a"
+  done
+  return 0
+}
+
 resolver_site() {
-  local token="$1" id nome alvo
-  local user_json sites_json
+  local token="$1"; shift
+  local user_json sites_json explicit_id resp body code escolhido id nome
 
   user_json=$(curl -s -m 20 -H "Authorization: Bearer $token" \
     "https://api.netlify.com/api/v1/user" 2>/dev/null || true)
@@ -206,72 +233,90 @@ resolver_site() {
     return 1
   fi
 
-  sites_json=$(curl -s -m 30 -H "Authorization: Bearer $token" \
-    "https://api.netlify.com/api/v1/sites?per_page=100" 2>/dev/null || true)
+  explicit_id="$(extraia_site_args "$@")"
 
-  if ! echo "$sites_json" | grep -q '"id"'; then
-    echo "→ API: não foi possível listar os sites (usando o siteId do state.json)"
-    return 0
-  fi
-
-  alvo=$(echo "$sites_json" | python3 -c '
-import json, sys
-sites = json.load(sys.stdin)
-alvo = sys.argv[1]; nome = sys.argv[2]
-achei = None
-for s in sites:
-    if s.get("id") == alvo:
-        achei = s
-        break
-if not achei:
-    for s in sites:
-        if (s.get("name") or "").lower() == nome.lower() or (s.get("ssl_url") or "").lower().startswith("https://" + nome.lower()):
-            achei = s
-            break
-if achei:
-    print(achei["id"], (achei.get("name") or "")[:40])
-else:
-    print("NONE", "")
-' "$SITE_ID" "$SITE_NAME" 2>/dev/null || echo "NONE ")
-
-  id=$(echo "$alvo" | awk '{print $1}')
-  nome=$(echo "$alvo" | cut -d' ' -f2-)
-
-  if [ "$id" = "NONE" ] || [ -z "$id" ]; then
-    echo "→ API: o site '$SITE_NAME' ($SITE_ID) não está na conta do token."
+  if [ -n "$explicit_id" ]; then
+    resp=$(curl -s -m 20 -H "Authorization: Bearer $token" \
+      -w '\n%{http_code}' \
+      "https://api.netlify.com/api/v1/sites/$explicit_id" 2>/dev/null || true)
+    body=$(printf '%s' "$resp" | sed '$d')
+    code=$(printf '%s' "$resp" | tail -n 1)
+    if [ "$code" = "200" ] && echo "$body" | grep -q '"id"'; then
+      SITE_ID="$explicit_id"
+      SITE_NAME=$(printf '%s' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("name") or "?")' 2>/dev/null || echo "?")
+      return 0
+    fi
+    echo "→ API: o site --site $explicit_id não está acessível para este token (HTTP ${code:-?})."
+    sites_json=$(curl -s -m 30 -H "Authorization: Bearer $token" \
+      "https://api.netlify.com/api/v1/sites?per_page=100" 2>/dev/null || true)
     echo "   Sites visíveis: $(echo "$sites_json" | python3 -c 'import json,sys; print(", ".join((s.get("name") or "?")+" ("+(s.get("id") or "")[:8]+")" for s in json.load(sys.stdin)[:12]) or "nenhum")' 2>/dev/null)"
     return 1
   fi
 
-  if [ "$id" != "$SITE_ID" ]; then
-    echo "→ siteId do state.json obsoleto — usando o id real da API: $id ($nome)"
+  # Sem --site: escolhe pelo nome, na ordem de prioridade dos alvos.
+  sites_json=$(curl -s -m 30 -H "Authorization: Bearer $token" \
+    "https://api.netlify.com/api/v1/sites?per_page=100" 2>/dev/null || true)
+
+  if ! echo "$sites_json" | grep -q '"id"'; then
+    echo "→ API: não foi possível listar os sites (seguindo com o alvo padrão ${SITE_ID})"
+    return 0
   fi
+
+  escolhido=$(echo "$sites_json" | python3 -c '
+import json, sys
+sites = json.load(sys.stdin)
+prioridade = ["essencia-do-cuidar", "essenciadocuidar", "ecuidar"]
+achei = None
+for pref in prioridade:
+    for s in sites:
+        nome_s = (s.get("name") or "").lower()
+        url_s = (s.get("ssl_url") or "").lower()
+        if pref == nome_s or url_s.startswith("https://" + pref + "."):
+            achei = s
+            break
+    if achei:
+        break
+if achei:
+    print(achei["id"], (achei.get("name") or "")[:40])
+else:
+    print("NONE", "")
+' 2>/dev/null || echo "NONE ")
+
+  id=$(echo "$escolhido" | awk '{print $1}')
+  nome=$(echo "$escolhido" | cut -d' ' -f2-)
+
+  if [ "$id" = "NONE" ] || [ -z "$id" ]; then
+    echo "→ API: nenhum dos sites (${ALVO_NOMES}) está na conta do token."
+    echo "   Sites visíveis: $(echo "$sites_json" | python3 -c 'import json,sys; print(", ".join((s.get("name") or "?")+" ("+(s.get("id") or "")[:8]+")" for s in json.load(sys.stdin)[:12]) or "nenhum")' 2>/dev/null)"
+    return 1
+  fi
+
   SITE_ID="$id"
   [ -n "$nome" ] && SITE_NAME="$nome"
   return 0
 }
 
 if [ -n "${NETLIFY_AUTH_TOKEN:-}" ]; then
-  if ! resolver_site "$NETLIFY_AUTH_TOKEN"; then
+  if ! resolver_site "$NETLIFY_AUTH_TOKEN" "$@"; then
     echo "ERRO: não foi possível resolver o site alvo — nada foi publicado." >&2
     exit 1
   fi
 fi
 
-cmd=("$netlify_bin" "$@")
-
-echo "→ site alvo: ${SITE_NAME} (id ${SITE_ID})"
-echo "→ cli: $netlify_bin"
-echo "→ executando: ${netlify_bin} $* --site ${SITE_ID}"
 tem_site_explicito=0
 for arg in "$@"; do
   case "$arg" in
     --site|--site=*|--create-site|--site-name) tem_site_explicito=1 ;;
   esac
 done
+cmd=("$netlify_bin" "$@")
 if [ "$tem_site_explicito" -eq 0 ]; then
   cmd+=(--site "$SITE_ID")
 fi
+
+echo "→ site alvo: ${SITE_NAME} (id ${SITE_ID})"
+echo "→ cli: $netlify_bin"
+echo "→ executando: ${cmd[*]}"
 
 # ⚠️ SEM `timeout`: nas runners do GitHub (Ubuntu 26.04) o `timeout` é a
 # reimplementação em Rust (uutils) e falha ao spawnar o processo com

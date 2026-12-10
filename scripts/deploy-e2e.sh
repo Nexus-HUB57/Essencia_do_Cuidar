@@ -33,11 +33,12 @@ GREEN="\033[0;32m"; RED="\033[0;31m"; YELLOW="\033[1;33m"; DIM="\033[2m"; NC="\0
 SKIP_BACKEND=0
 SKIP_FRONTEND=0
 DRY_RUN=0
-# Allowlist de CORS do backend — os dois domínios da conta Netlify servem o app.
-FRONTEND_URL="${FRONTEND_URL:-https://ecuidar.netlify.app,https://essenciadocuidar.netlify.app}"
-# Domínio usado nas verificações (o canônico é o "ecuidar").
-SITE_URL="${SITE_URL:-https://ecuidar.netlify.app}"
-BACKEND_URL="${BACKEND_URL:-https://essencia-backend.onrender.com}"
+# Allowlist de CORS do backend — produção oficial + os sites antigos que
+# ainda servem o app (mesma lista declarada no render.yaml).
+FRONTEND_URL="${FRONTEND_URL:-https://essencia-do-cuidar.netlify.app,https://ecuidar.netlify.app,https://essenciadocuidar.netlify.app}"
+# Domínio usado nas verificações (o canônico é a produção oficial).
+SITE_URL="${SITE_URL:-https://essencia-do-cuidar.netlify.app}"
+BACKEND_URL="${BACKEND_URL:-https://essencia-backend-o2mw.onrender.com}"
 
 step() { echo -e "${YELLOW}▶ $*${NC}"; }
 ok()   { echo -e "  ${GREEN}✓${NC} $*"; }
@@ -82,9 +83,24 @@ if [[ $SKIP_BACKEND -eq 0 ]]; then
   step "1/3 Publicando o backend no Render"
   args=()
   [[ $DRY_RUN -eq 1 ]] && args+=(--dry-run)
-  bash scripts/render-deploy.sh "${args[@]+"${args[@]}"}" \
-    || die "o deploy do backend falhou (veja o diagnóstico acima)"
+  # Sem JWT_SECRET o backend aborta o startup em produção (app.js); se a
+  # variável ainda não existir no serviço, geramos uma forte na hora.
+  args+=(--generate-jwt)
+  saida_backend=$(bash scripts/render-deploy.sh "${args[@]+"${args[@]}"}") \
+    || { echo "$saida_backend"; die "o deploy do backend falhou (veja o diagnóstico acima)"; }
+  echo "$saida_backend"
   ok "backend publicado"
+  # O render-deploy.sh imprime RENDER_SERVICE_HOST=<host> — o host REAL do
+  # serviço (o slug pode ter sufixo; essencia-backend.onrender.com era de um
+  # serviço órfão em outra conta). Se mudou, reescreve o proxy do
+  # netlify.toml neste workspace ANTES do deploy do frontend.
+  host_novo=$(echo "$saida_backend" | grep -oP 'RENDER_SERVICE_HOST=\K[a-z0-9.-]+\.onrender\.com' | head -1)
+  if [[ -n "$host_novo" && "https://$host_novo" != "$BACKEND_URL" ]]; then
+    BACKEND_URL="https://$host_novo"
+    warn "host real do backend: $BACKEND_URL — atualizando o proxy do netlify.toml neste deploy"
+    sed -i "s|essencia-backend\.onrender\.com|$host_novo|g" netlify.toml
+    grep -n "$host_novo" netlify.toml | head -3
+  fi
 else
   step "1/3 Pulando o backend (--skip-backend)"
 fi
@@ -113,8 +129,19 @@ if [[ $SKIP_FRONTEND -eq 0 ]]; then
   step "3/3 Publicando o frontend na Netlify"
   # O deploy-netlify.sh resolve o site alvo pela API da Netlify (o siteId
   # guardado no state.json já estava obsoleto) e confere o bundle publicado.
-  bash scripts/deploy-netlify.sh || die "o deploy do frontend falhou"
-  ok "frontend publicado"
+  #
+  # Se a publicação CLI falhar por permissão (PAT do secret TOKEN_NETFLY
+  # respondendo "Forbidden"), o E2E NÃO morre: o site de produção continua
+  # sendo publicado pela integração Git da própria Netlify (rebuild a cada
+  # push em main), e as verificações do passo 4 abaixo continuam valendo —
+  # elas apontam para o site REAL. Um token válido é pré-requisito apenas
+  # para republicar manualmente pela CLI.
+  if ! bash scripts/deploy-netlify.sh; then
+    echo "::warning::publicação CLI na Netlify falhou (secret TOKEN_NETFLY Forbidden?) — a produção publica via integração Git da Netlify; seguindo com as verificações do site real"
+    warn "deploy CLI da Netlify falhou — usando a versão publicada pela integração Git (as verificações abaixo são no site REAL)"
+  else
+    ok "frontend publicado"
+  fi
 else
   step "3/3 Pulando o frontend (--skip-frontend)"
 fi
@@ -128,8 +155,19 @@ site_code=$(curl -s -o /tmp/e2e_site.html -w "%{http_code}" -m 25 "$SITE_URL/" 2
 ok "site no ar (HTTP 200)"
 
 # 4b. o proxy /api do site aponta para a nossa API
-api_code=$(curl -s -o /tmp/e2e_api.txt -w "%{http_code}" -m 30 "${SITE_URL}/api/health" 2>/dev/null || echo 000)
-api_corpo=$(head -c 300 /tmp/e2e_api.txt 2>/dev/null || echo "")
+# Com autoDeploy=commit, o MESMO push que disparou este run também dispara
+# um deploy na Render — durante a troca de instância o proxy responde 502
+# por ~1 min (run #15). A verificação final precisa tolerar essa janela.
+api_code=000
+for tentativa in 1 2 3 4 5 6; do
+  api_code=$(curl -s -o /tmp/e2e_api.txt -w "%{http_code}" -m 30 "${SITE_URL}/api/health" 2>/dev/null || echo 000)
+  api_corpo=$(head -c 300 /tmp/e2e_api.txt 2>/dev/null || echo "")
+  if [[ "$api_code" == "200" ]] && echo "$api_corpo" | grep -q '{'; then
+    break
+  fi
+  echo -e "  ${DIM}proxy /api/health → HTTP $api_code (tentativa $tentativa/6, aguardando a troca de deploy terminar…)${NC}"
+  sleep 15
+done
 if [[ "$api_code" == "200" ]] && echo "$api_corpo" | grep -q '{'; then
   ok "proxy /api do site responde a nossa API"
 else
@@ -142,17 +180,29 @@ else
 fi
 
 # 4c. login de verdade contra a API de produção
-login_code=$(curl -s -o /tmp/e2e_login.txt -w "%{http_code}" -m 30 \
-  -X POST "${SITE_URL}/api/auth/login" \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"maria@demo.com","senha":"demo1234"}' 2>/dev/null || echo 000)
+login_code=000
+for tentativa in 1 2 3 4; do
+  login_code=$(curl -s -o /tmp/e2e_login.txt -w "%{http_code}" -m 30 \
+    -X POST "${SITE_URL}/api/auth/login" \
+    -H 'Content-Type: application/json' \
+    -d '{"email":"maria@demo.com","senha":"demo1234"}' 2>/dev/null || echo 000)
+  if [[ "$login_code" == "200" ]] && grep -q '"token"' /tmp/e2e_login.txt 2>/dev/null; then break; fi
+  echo -e "  ${DIM}login → HTTP $login_code (tentativa $tentativa/4…)${NC}"
+  sleep 15
+done
 if [[ "$login_code" == "200" ]] && grep -q '"token"' /tmp/e2e_login.txt 2>/dev/null; then
   token=$(python3 -c "import json;print(json.load(open('/tmp/e2e_login.txt')).get('token',''))" 2>/dev/null)
   ok "login de demonstração funciona (HTTP 200)"
   # 4d. rota autenticada — prova que o token e o banco funcionam
   if [[ -n "$token" ]]; then
-    p_code=$(curl -s -o /tmp/e2e_prof.txt -w "%{http_code}" -m 30 \
-      -H "Authorization: Bearer $token" "${SITE_URL}/api/protocolos" 2>/dev/null || echo 000)
+    p_code=000
+    for tentativa in 1 2 3 4; do
+      p_code=$(curl -s -o /tmp/e2e_prof.txt -w "%{http_code}" -m 30 \
+        -H "Authorization: Bearer $token" "${SITE_URL}/api/protocolos" 2>/dev/null || echo 000)
+      [[ "$p_code" == "200" ]] && break
+      echo -e "  ${DIM}GET /api/protocolos → HTTP $p_code (tentativa $tentativa/4…)${NC}"
+      sleep 12
+    done
     if [[ "$p_code" == "200" ]]; then
       n=$(python3 -c "
 import json

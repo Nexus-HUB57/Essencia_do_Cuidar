@@ -11,8 +11,11 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: netlify-deploy
-  cancel-in-progress: true
+  # MESMO grupo do deploy-e2e.yml: os dois publicam na Netlify e, se
+  # rodarem em paralelo (mesmo push), o netlify-cli recebe "JSONHTTPError:
+  # Forbidden" — só um deploy por vez.
+  group: deploy-producao
+  cancel-in-progress: false
 
 jobs:
   backend-test:
@@ -112,35 +115,18 @@ jobs:
           VITE_API_URL: ${{ vars.VITE_API_URL || '/api' }}
         run: bash scripts/netlify-pre-deploy-check.sh
 
-      # Deploy via Netlify CLI — tenta com token, fallback para anônimo (limpa env)
+      # Deploy via Netlify CLI — lógica completa em scripts/netlify-publish.sh
+      # (sanitiza secrets, identifica conta, escolhe o alvo: essenciadocuidar
+      # preferencial ou ecuidar como alternativa — mesmo app/repositório — e
+      # publica --prod --site; falha ruidosamente se não publicar)
       - name: Deploy na Netlify
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         id: netlify
         env:
-          NETLIFY_AUTH_TOKEN: ${{ secrets.TOKEN_NETFLY }}
-        run: |
-          npm install -g netlify-cli
-
-          cd frontend
-
-          # Tenta deploy com token (NETLIFY_AUTH_TOKEN está no env)
-          echo "Tentando deploy com TOKEN_NETFLY..."
-          npx netlify deploy --prod --dir dist --message "Deploy ${{ github.sha }}" > /tmp/deploy.log 2>&1 || true
-          DEPLOY_URL=$(grep -oP 'https://[a-z0-9-]+\.netlify\.app' /tmp/deploy.log | head -1)
-
-          # Se falhou, REMOVE o token do env e tenta anônimo
-          if [ -z "$DEPLOY_URL" ]; then
-            echo "Token falhou. Removendo NETLIFY_AUTH_TOKEN do env..."
-            unset NETLIFY_AUTH_TOKEN
-            npx netlify deploy --prod --dir dist --allow-anonymous --message "Deploy ${{ github.sha }}" > /tmp/deploy.log 2>&1 || true
-            # Busca URL no formato "Site URL: http://xxx.netlify.app" ou direto
-            DEPLOY_URL=$(grep -oP 'https?://[a-z0-9-]+\.netlify\.app' /tmp/deploy.log | head -1)
-          fi
-
-          echo "deploy-url=$DEPLOY_URL" >> "$GITHUB_OUTPUT"
-          echo "Deploy URL: $DEPLOY_URL"
-          echo "---"
-          cat /tmp/deploy.log | tail -10
+          NETLIFY_TOKEN_A: ${{ secrets.CREDENCIAIS_NETFLY }}
+          NETLIFY_TOKEN_B: ${{ secrets.TOKEN_NETFLY }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: bash scripts/netlify-publish.sh
 
       - name: Resumo
         if: always()

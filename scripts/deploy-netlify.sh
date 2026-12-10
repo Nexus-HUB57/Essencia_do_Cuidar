@@ -55,7 +55,13 @@ if [[ -z "${NETLIFY_AUTH_TOKEN:-}" ]]; then
    Gere um token em Netlify → Account settings → Personal access tokens e
    exporte antes de rodar este script."
 fi
-command -v netlify >/dev/null 2>&1 || fail "netlify-cli não instalado (npm install -g netlify-cli)"
+# netlify-cli pode não estar instalado (ex.: runner limpo do Actions) —
+# instala na hora em vez de falhar.
+command -v netlify >/dev/null 2>&1 || {
+  step "Instalando netlify-cli"
+  npm install -g netlify-cli --no-audit --no-fund >/dev/null 2>&1 \
+    || fail "não consegui instalar o netlify-cli (npm install -g netlify-cli)"
+}
 
 step "Validando o token e resolvendo o site alvo"
 user_json=$(curl -s -m 20 -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" \
@@ -131,14 +137,31 @@ echo "$deploy_out" | sed 's/^/  /' | tail -n 15
 
 # ── 4. verificação ───────────────────────────────────────────────────────
 step "Conferindo o site publicado"
-sleep 5
-published=$(curl -s "$site_url/" | grep -oE 'assets/index-[A-Za-z0-9_-]+\.js' | head -1)
-if [ "$published" = "$BUNDLE" ]; then
-  echo -e "  ${GREEN}✓${NC} no ar: $site_url ($published)"
-  exit 0
-fi
+# VERIFICAÇÃO FUNCIONAL (não por hash): além do CLI, a integração Git da
+# Netlify também publica em pushes na main — quem publicar por último ganha
+# e o hash pode divergir mesmo com dois deploys saudáveis (25/11). O que
+# importa: o site responde, o asset referenciado existe e o proxy /api
+# devolve a nossa API.
+espera=5; limite=120
+while true; do
+  sleep "$espera"
+  published=$(curl -s "$site_url/" | grep -oE 'assets/index-[A-Za-z0-9_-]+\.js' | head -1)
+  site_ok=$(curl -s -o /dev/null -w "%{http_code}" -m 25 "$site_url/")
+  asset_ok=$(curl -s -o /dev/null -w "%{http_code}" -m 25 "$site_url/$published")
+  proxy_ok=$(curl -s -m 30 "$site_url/api/health" | grep -c '"ok"')
+  if [ "$site_ok" = "200" ] && [ "$asset_ok" = "200" ] && [ "$proxy_ok" -ge 1 ]; then
+    if [ "$published" != "$BUNDLE" ]; then
+      echo -e "  ${YELLOW}⚠${NC} no ar bundle '$published' (o nosso era '$BUNDLE') — a integração Git da Netlify publicou depois; conteúdo funcional, seguindo."
+    else
+      echo -e "  ${GREEN}✓${NC} no ar: $site_url ($published)"
+    fi
+    echo -e "  ${GREEN}✓${NC} proxy /api/health responde a nossa API"
+    exit 0
+  fi
+  [ "$espera" -ge "$limite" ] && break
+  espera=$((espera + 10))
+done
 
-echo -e "  ${YELLOW}⚠${NC} o site ainda serve '$published' (esperado '$BUNDLE')."
-echo "    A propagação no CDN da Netlify costuma levar 1-3 minutos."
-echo "    Confira em: $site_url"
+echo -e "  ${RED}✗${NC} após ${limite}s o site não passou na verificação funcional"
+echo "    site=$site_ok asset($published)=$asset_ok proxy=/api/health ok=$proxy_ok"
 exit 1

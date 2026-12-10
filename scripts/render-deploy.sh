@@ -65,6 +65,10 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+# --generate-jwt é lido dentro do Python via os.environ — sem o export o
+# flag era engolido e o JWT_SECRET nunca era gerado.
+export GENERATE_JWT
+
 cd "$REPO_ROOT"
 
 # ── 1. chave da API ────────────────────────────────────────────────────────
@@ -88,7 +92,7 @@ render_curl() {
 }
 
 step "Validando a chave da API do Render"
-services_json=$(render_curl GET "/services")
+services_json=$(render_curl GET "/services?limit=100")
 if echo "$services_json" | grep -q '"code":"unauthorized"\|"code":"invalid"\|"message":"Unauthorized"'; then
   die "a chave da API do Render foi recusada. Confira RENDER_API_KEY."
 fi
@@ -184,27 +188,127 @@ DESIRED_HEALTH=$(echo "$desired_json" | python3 -c "import json,sys; print(json.
 
 ok "serviço declarado: $SERVICE_NAME (rootDir=$DESIRED_ROOT, start=$DESIRED_START)"
 
-# ── 3. localizar o serviço ─────────────────────────────────────────────────
+# ── 3. localizar o serviço (ou criá-lo) ──────────────────────────────────────
 step "Localizando o serviço na Render"
+FRONTEND_URL="${FRONTEND_URL:-https://ecuidar.netlify.app,https://essenciadocuidar.netlify.app}"
 SERVICE_ID="${RENDER_SERVICE_ID:-}"
 if [[ -z "$SERVICE_ID" ]]; then
+  # A API devolve [{"service": {...}, "cursor": ...}] e o type é "web_service".
   SERVICE_ID=$(echo "$services_json" | python3 -c "
 import json,sys
 nome='$SERVICE_NAME'
 try: d=json.load(sys.stdin)
 except Exception: sys.exit(0)
+if not isinstance(d,list): sys.exit(0)
 for s in d:
-    if s.get('type')=='web' and (s.get('name')==nome or s.get('slug')==nome):
-        print(s['id']); break
+    svc = s.get('service') if isinstance(s,dict) and isinstance(s.get('service'),dict) else s
+    if not isinstance(svc,dict): continue
+    if svc.get('type') in ('web_service','web') and (svc.get('name')==nome or svc.get('slug')==nome):
+        print(svc['id']); break
 ")
 fi
-[[ -n "$SERVICE_ID" ]] || die "serviço '$SERVICE_NAME' não encontrado (use RENDER_SERVICE_ID=<srv-xxx>)
-   Serviços visíveis: $(echo "$services_json" | python3 -c "
+
+# Fallback: casa por nome parcial + domínio *.onrender.com (o slug pode ter
+# sufixo quando o subdomínio exato pertence a outro serviço).
+if [[ -z "$SERVICE_ID" ]]; then
+  for sid in $(echo "$services_json" | python3 -c "
 import json,sys
 try: d=json.load(sys.stdin)
-except Exception: d=[]
-print(', '.join(f\"{s.get('name')}({s.get('type')})\" for s in d) or 'nenhum')
-")"
+except Exception: sys.exit(0)
+if not isinstance(d,list): sys.exit(0)
+for s in d:
+    svc = s.get('service') if isinstance(s,dict) and isinstance(s.get('service'),dict) else s
+    if not isinstance(svc,dict): continue
+    if svc.get('type') in ('web_service','web') and 'essencia' in ((svc.get('name') or '') + ' ' + (svc.get('slug') or '')):
+        print(svc['id'])
+" 2>/dev/null); do
+    if render_curl GET "/services/$sid/domains" | grep -q 'essencia'; then
+      SERVICE_ID="$sid"
+      break
+    fi
+  done
+fi
+
+# Nada encontrado: cria o serviço declarado no render.yaml, na conta da
+# chave. Era o buraco do incidente de 23/11 — a chave apontava para uma
+# conta sem o serviço (ou sem nenhum), e o script só sabia falhar.
+if [[ -z "$SERVICE_ID" ]]; then
+  if [[ $DRY_RUN -eq 1 ]]; then
+    die "serviço '$SERVICE_NAME' não existe na conta desta chave — sem --dry-run eu o criaria agora"
+  fi
+  warn "serviço '$SERVICE_NAME' não existe nesta conta Render — criando via API"
+  # GET /owners → [{"owner": {...}, "cursor": ...}] — o id vem embrulhado.
+  # Preferimos o workspace pessoal (type=user) quando houver mais de um.
+  owners_raw=$(render_curl GET "/owners")
+  OWNER_ID=$(echo "$owners_raw" | python3 -c "
+import json,sys
+try: d=json.load(sys.stdin)
+except Exception: sys.exit(0)
+lst = d if isinstance(d,list) else (d.get('data') or [])
+cands=[]
+for x in lst:
+    o = x.get('owner') if isinstance(x,dict) and isinstance(x.get('owner'),dict) else x
+    if isinstance(o,dict) and o.get('id'):
+        cands.append((0 if o.get('type')=='user' else 1, o['id']))
+cands.sort()
+print(cands[0][1] if cands else '')" 2>/dev/null)
+  [[ -n "$OWNER_ID" ]] || die "não consegui resolver o workspace (GET /owners). Resposta bruta: $(echo "$owners_raw" | head -c 300)"
+  ok "workspace: $OWNER_ID"
+  payload=$(FRONTEND_URL_CFG="$FRONTEND_URL" OWNER_ID="$OWNER_ID" \
+    BUILD_CMD="$DESIRED_BUILD" START_CMD="$DESIRED_START" ROOT_CMD="$DESIRED_ROOT" HEALTH_CMD="$DESIRED_HEALTH" \
+    python3 - <<'PY'
+import json, os
+env = [
+    {"key": "NODE_ENV", "value": "production"},
+    # Render gera um segredo forte no servidor — o valor nunca passa pelo repo.
+    {"key": "JWT_SECRET", "generateValue": True},
+    {"key": "FRONTEND_URL", "value": os.environ["FRONTEND_URL_CFG"]},
+    {"key": "STRIPE_MOCK", "value": "true"},
+    {"key": "SEED_ON_BOOT", "value": "true"},
+]
+print(json.dumps({
+    "type": "web_service",
+    "name": "essencia-backend",
+    "ownerId": os.environ["OWNER_ID"],
+    "repo": "https://github.com/Nexus-HUB57/Essencia_do_Cuidar",
+    "branch": "main",
+    "autoDeployTrigger": "commit",
+    "rootDir": os.environ["ROOT_CMD"],
+    "serviceDetails": {
+        "plan": "free",
+        "runtime": "node",
+        "healthCheckPath": os.environ["HEALTH_CMD"] or "/api/health",
+        # buildCommand/startCommand vivem em envSpecificDetails (spec:
+        # nativeEnvironmentDetailsPOST), não no nível do serviceDetails.
+        "envSpecificDetails": {
+            "buildCommand": os.environ["BUILD_CMD"],
+            "startCommand": os.environ["START_CMD"],
+        },
+    },
+    "envVars": env,
+}))
+PY
+)
+  criado=$(render_curl POST "/services" "$payload")
+  # A API responde {"deployId": "...", "service": {...}} — o id pode vir
+  # aninhado; aceitar nas duas formas evita "criou e morreu" (25/11).
+  SERVICE_ID=$(echo "$criado" | python3 -c "
+import json,sys
+try: d=json.load(sys.stdin)
+except Exception: sys.exit(0)
+print(d.get('id') or (d.get('service') or {}).get('id') or '')" 2>/dev/null)
+  if [[ -z "$SERVICE_ID" ]]; then
+    if echo "$criado" | grep -q 'insufficient_token_scope'; then
+      die "a chave da API não tem permissão de ESCRITA ($(echo "$criado" | head -c 160)).
+   Recrie a chave com escopo de escrita (services.read_write, ou acesso total):
+   Render → Account Settings → API Keys → Create API Key — e atualize a
+   secret RENDER_API_KEY no GitHub antes de rodar de novo."
+    fi
+    die "falha ao criar o serviço: $(echo "$criado" | head -c 300)"
+  fi
+  ok "serviço criado: $SERVICE_ID"
+  unset payload criado
+fi
 
 svc=$(render_curl GET "/services/$SERVICE_ID")
 echo "$svc" | grep -q '"id"' || die "não consegui ler o serviço $SERVICE_ID: $(echo "$svc" | head -c 200)"
@@ -212,12 +316,55 @@ echo "$svc" | grep -q '"id"' || die "não consegui ler o serviço $SERVICE_ID: $
 CURRENT_REPO=$(echo "$svc"     | python3 -c "import json,sys; print(json.load(sys.stdin).get('repo') or '')")
 CURRENT_BRANCH=$(echo "$svc"   | python3 -c "import json,sys; print(json.load(sys.stdin).get('branch') or '')")
 CURRENT_ROOT=$(echo "$svc"     | python3 -c "import json,sys; print(json.load(sys.stdin).get('rootDir') or '')")
-CURRENT_BUILD=$(echo "$svc"    | python3 -c "import json,sys; d=json.load(sys.stdin); print((d.get('serviceDetails') or {}).get('buildCommand') or '')")
-CURRENT_START=$(echo "$svc"    | python3 -c "import json,sys; d=json.load(sys.stdin); print((d.get('serviceDetails') or {}).get('startCommand') or '')")
+# buildCommand/startCommand podem vir em serviceDetails OU em
+# serviceDetails.envSpecificDetails — ler os dois lugares.
+CURRENT_BUILD=$(echo "$svc"    | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+sd=d.get('serviceDetails') or {}
+print(sd.get('buildCommand') or (sd.get('envSpecificDetails') or {}).get('buildCommand') or '')" 2>/dev/null)
+CURRENT_START=$(echo "$svc"    | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+sd=d.get('serviceDetails') or {}
+print(sd.get('startCommand') or (sd.get('envSpecificDetails') or {}).get('startCommand') or '')" 2>/dev/null)
 CURRENT_AUTO=$(echo "$svc"     | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('autoDeployTrigger') or d.get('autoDeploy') or '')")
 BUILD_SOURCE=$(echo "$svc"     | python3 -c "import json,sys; print(json.load(sys.stdin).get('buildSourceId') or '')")
 SERVICE_SLUG=$(echo "$svc"     | python3 -c "import json,sys; print(json.load(sys.stdin).get('slug') or '')")
-SERVICE_HOST="${RENDER_SERVICE_HOST:-${SERVICE_SLUG}.onrender.com}"
+# Diagnóstico cru: se um deploy morrer em update_failed, o log mostra aqui
+# como a Render realmente guardou os comandos (shape variou entre versões).
+echo "$svc" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+sd=d.get('serviceDetails') or {}
+print('  serviceDetails cru: ' + json.dumps({k: sd.get(k) for k in ('buildCommand','startCommand','envSpecificDetails','healthCheckPath','plan') if sd.get(k) is not None}, ensure_ascii=False))" 2>/dev/null
+
+# Host real do serviço: varredura profunda na resposta de /domains por
+# qualquer string *.onrender.com (o shape exato variou entre versões da API).
+# O slug é o fallback documentado: o subdomínio padrão é https://<slug>.onrender.com
+HOST_RESOLVIDO=$(render_curl GET "/services/$SERVICE_ID/domains" | python3 -c "
+import json,sys,re
+try: d=json.load(sys.stdin)
+except Exception: sys.exit(0)
+hosts=[]
+def walk(n):
+    if isinstance(n,dict):
+        for v in n.values(): walk(v)
+    elif isinstance(n,list):
+        for v in n: walk(v)
+    elif isinstance(n,str) and re.fullmatch(r'[a-z0-9-]+\.onrender\.com', n):
+        hosts.append(n)
+walk(d)
+print(hosts[0] if hosts else '')" 2>/dev/null)
+if [[ -n "$HOST_RESOLVIDO" ]]; then
+  ok "host público: $HOST_RESOLVIDO"
+else
+  HOST_RESOLVIDO="${SERVICE_SLUG}.onrender.com"
+  warn "domínios ainda não listados pela API — usando o slug: $HOST_RESOLVIDO"
+fi
+SERVICE_HOST="${RENDER_SERVICE_HOST:-$HOST_RESOLVIDO}"
+# Marcador lido pelo deploy-e2e.sh para alinhar proxy/verificação ao host real:
+echo "RENDER_SERVICE_HOST=$SERVICE_HOST"
 
 echo "  id        : $SERVICE_ID"
 echo "  repo      : ${CURRENT_REPO:-<vazio>}"
@@ -257,10 +404,13 @@ if not tem_bs:
         patch["rootDir"] = os.environ["DESIRED_ROOT"]
 
 sd = svc.get("serviceDetails") or {}
+esd = sd.get("envSpecificDetails") or {}
+build_atual = sd.get("buildCommand") or esd.get("buildCommand") or ""
+start_atual = sd.get("startCommand") or esd.get("startCommand") or ""
 novo_sd = {}
-if (sd.get("buildCommand") or "") != os.environ["DESIRED_BUILD"] and not tem_bs:
+if build_atual != os.environ["DESIRED_BUILD"] and not tem_bs:
     novo_sd["buildCommand"] = os.environ["DESIRED_BUILD"]
-if (sd.get("startCommand") or "") != os.environ["DESIRED_START"]:
+if start_atual != os.environ["DESIRED_START"]:
     novo_sd["startCommand"] = os.environ["DESIRED_START"]
 if novo_sd:
     patch["serviceDetails"] = novo_sd
@@ -326,13 +476,40 @@ fi
 # ── 5. variáveis de ambiente ───────────────────────────────────────────────
 step "Conferindo as variáveis de ambiente"
 env_json=$(render_curl GET "/services/$SERVICE_ID/env-vars")
+# A API lista como [{cursor, envVar:{key,value}}] — o par real vem aninhado
+# em .envVar; ler o nível raiz produzia "None=None" e o PUT subsequente
+# APAGAVA o JWT_SECRET gerado no create (deploy morria no boot, 25/11).
 env_map=$(echo "$env_json" | python3 -c "
 import json,sys
 try: d=json.load(sys.stdin)
 except Exception: d=[]
+if isinstance(d, dict):
+    d = d.get('envVars') or d.get('data') or []
+linhas=[]
 for e in d:
-    print(f\"{e.get('key')}={e.get('value')}\")
+    if not isinstance(e, dict): continue
+    v = e.get('envVar') if isinstance(e.get('envVar'), dict) else e
+    k = v.get('key')
+    if k is None: continue
+    val = v.get('value')
+    linhas.append(f\"{k}={val if val is not None else ''}\")
+print('\n'.join(linhas))
 " 2>/dev/null)
+
+# Se o parse não achou NENHUMA chave, mostra a estrutura crua (valores
+# mascarados) — o shape da resposta variou entre versões da API.
+if [[ -z "$env_map" ]]; then
+  echo "$env_json" | python3 -c "
+import json,sys
+def mask(o):
+    if isinstance(o, dict): return {k: ('***' if k == 'value' else mask(v)) for k, v in o.items()}
+    if isinstance(o, list): return [mask(x) for x in o[:3]]
+    return o
+try: d=json.load(sys.stdin)
+except Exception as e: d=f'(json invalido: {e})'
+print('  estrutura crua de env-vars: ' + json.dumps(mask(d), default=str)[:500])
+" 2>/dev/null
+fi
 
 current_env=$(echo "$env_map" | cut -d= -f1 | tr '\n' ' ')
 echo "  definidas: ${current_env:-<nenhuma>}"
@@ -387,11 +564,24 @@ for e in json.load(sys.stdin):
     print(f\"    {e['key']}={mostrar}\")
 "
 else
-  out=$(render_curl PUT "/services/$SERVICE_ID/env-vars" "$merged")
-  if echo "$out" | grep -q '"key"\|"envVar"\|\['; then
-    ok "variáveis de ambiente gravadas"
+  # O PUT dispara um deploy novo na Render mesmo sem mudanças — com isso
+  # cada execução empilhava 2+ deploys na fila (timeout 900s no run #14).
+  # Só grava quando o conteúdo mergeado difere do atual.
+  atual_ord=$(echo "$env_map" | grep -v '^$' | sort)
+  merged_ord=$(echo "$merged" | python3 -c "
+import json,sys
+for e in json.load(sys.stdin):
+    print(f\"{e['key']}={e['value']}\")
+" | sort)
+  if [ "$atual_ord" = "$merged_ord" ]; then
+    ok "variáveis de ambiente já estão corretas — sem gravação, sem deploy extra"
   else
-    bad "falha ao gravar env-vars: $(echo "$out" | head -c 300)"
+    out=$(render_curl PUT "/services/$SERVICE_ID/env-vars" "$merged")
+    if echo "$out" | grep -q '"key"\|"envVar"\|\['; then
+      ok "variáveis de ambiente gravadas"
+    else
+      bad "falha ao gravar env-vars: $(echo "$out" | head -c 300)"
+    fi
   fi
 fi
 
@@ -409,7 +599,11 @@ fi
 
 step "Disparando o deploy"
 deploy=$(render_curl POST "/services/$SERVICE_ID/deploys" '{"clearCache":"do_not_clear","deployMode":"build_and_deploy"}')
-DEPLOY_ID=$(echo "$deploy" | python3 -c "import json,sys; print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+DEPLOY_ID=$(echo "$deploy" | python3 -c "
+import json,sys
+try: d=json.load(sys.stdin)
+except Exception: sys.exit(0)
+print(d.get('id') or (d.get('deploy') or {}).get('id') or '')" 2>/dev/null)
 if [[ -z "$DEPLOY_ID" ]]; then
   die "não consegui disparar o deploy: $(echo "$deploy" | head -c 300)"
 fi
@@ -432,6 +626,30 @@ while true; do
 import json,sys
 d=json.load(sys.stdin)
 print('  commit:', (d.get('commit') or {}).get('id','')[:8], '| trigger:', d.get('trigger'))
+" 2>/dev/null
+      # Busca os LOGS reais do deploy na API — sem eles o diagnóstico é
+      # chute (o boot do app pode quebrar por N motivos fora do código).
+      step "Buscando os logs do deploy na API do Render"
+      logs_raw=$(render_curl GET "/logs?service%5B%5D=$SERVICE_ID&deploy%5B%5D=$DEPLOY_ID&limit=60&order=descending")
+      echo "$logs_raw" | python3 -c "
+import json,sys
+try: d=json.load(sys.stdin)
+except Exception:
+    print('  (logs indisponíveis na API)'); sys.exit(0)
+def mensagens(o, saco):
+    if isinstance(o, dict):
+        m = o.get('log') if isinstance(o.get('log'), dict) else o
+        msg = m.get('message') or m.get('msg')
+        if msg: saco.append(str(msg))
+        for v in o.values(): mensagens(v, saco)
+    elif isinstance(o, list):
+        for v in o: mensagens(v, saco)
+saco=[]
+mensagens(d, saco)
+if not saco:
+    print('  (nenhuma mensagem de log retornada)')
+for linha in saco[:60]:
+    print('  |', linha[:220])
 " 2>/dev/null
       echo "  Logs: https://dashboard.render.com/web/$SERVICE_ID"
       exit 1 ;;
@@ -483,9 +701,20 @@ IFS=',' read -ra ORIGENS <<< "$FRONTEND_URL"
 for origem in "${ORIGENS[@]}"; do
   origem="$(echo "$origem" | tr -d '[:space:]')"
   [ -z "$origem" ] && continue
-  hdr=$(curl -sI -m 25 -H "Origin: $origem" "${HEALTH_URL}" \
-        | grep -i "^access-control-allow-origin:" | tr -d '\r' | head -1 \
-        | cut -d: -f2- | sed 's/^ *//')
+  hdr=""
+  # Instâncias free do Render respondem 502/504 por alguns segundos após o
+  # deploy (spin-up/spin-down). Sem retry, um 502 transitório vira falso
+  # negativo de CORS (aconteceu no run #45 do Deploy E2E).
+  for tentativa in 1 2 3; do
+    hdr=$(curl -sI -m 25 -H "Origin: $origem" "${HEALTH_URL}" \
+          | grep -i "^access-control-allow-origin:" | tr -d '\r' | head -1 \
+          | cut -d: -f2- | sed 's/^ *//')
+    if echo "$hdr" | grep -qi "$(echo "$origem" | sed 's|https://||')"; then
+      break
+    fi
+    warn "CORS não confirmado para $origem (tentativa $tentativa/3) — aguardando a instância free estabilizar…"
+    sleep 12
+  done
   if echo "$hdr" | grep -qi "$(echo "$origem" | sed 's|https://||')"; then
     ok "CORS liberado para $origem"
     cors_ok=$((cors_ok+1))

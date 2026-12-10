@@ -34,10 +34,18 @@ on:
       skip_frontend:
         description: "Não republicar o frontend"
         type: boolean
-        default: false
+        default: true
+        # Padrão true ENQUANTO o secret TOKEN_NETFLY responde "Forbidden"
+        # (PAT sem permissão de deploy no site). O site de produção continua
+        # sendo publicado pela integração Git da própria Netlify (rebuild a
+        # cada push em main). Depois de renovar o PAT no painel da Netlify e
+        # atualizar o secret TOKEN_NETFLY, volte este default para false.
 
 concurrency:
-  group: deploy-e2e
+  # MESMO grupo do deploy-netlify.yml: os dois publicam na Netlify e, se
+  # rodarem em paralelo (mesmo push), o netlify-cli recebe "JSONHTTPError:
+  # Forbidden" — só um deploy por vez.
+  group: deploy-producao
   cancel-in-progress: false
 
 permissions:
@@ -90,14 +98,21 @@ jobs:
 
       - name: Build do frontend
         working-directory: frontend
+        env:
+          # Mesmo valor do netlify.toml (build.environment) — sem isso o
+          # bundle sai com hash diferente do da integração Git da Netlify.
+          VITE_API_URL: /api
         run: npm run build
 
       - name: Publicar e verificar ponta a ponta
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           NETLIFY_AUTH_TOKEN: ${{ secrets.TOKEN_NETFLY }}
-          FRONTEND_URL: https://essenciadocuidar.netlify.app
-          BACKEND_URL: https://essencia-backend.onrender.com
+          # CORS do backend: produção oficial (essencia-do-cuidar, com
+          # hífens) + os sites antigos (ecuidar/essenciadocuidar) que ainda
+          # servem o app. NÃO deixar só um.
+          FRONTEND_URL: "https://essencia-do-cuidar.netlify.app,https://ecuidar.netlify.app,https://essenciadocuidar.netlify.app"
+          BACKEND_URL: https://essencia-backend-o2mw.onrender.com
         run: |
           args=()
           [ "${{ inputs.skip_backend }}" = "true" ] && args+=(--skip-backend)
@@ -110,12 +125,14 @@ jobs:
           {
             echo "### Deploy E2E"
             echo ""
-            echo "- Frontend: https://essenciadocuidar.netlify.app"
-            echo "- Backend:  https://essencia-backend.onrender.com"
+            echo "- Frontend (canônico): https://ecuidar.netlify.app"
+            echo "- Frontend (produção, pendente de PAT com permissão de deploy): https://essenciadocuidar.netlify.app"
+            echo "- Backend:  https://essencia-backend-o2mw.onrender.com"
             echo ""
             echo "| Verificação | Resultado |"
             echo "|---|---|"
-            echo "| Site (HTTP) | $(curl -s -o /dev/null -w '%{http_code}' -m 20 https://essenciadocuidar.netlify.app/ || echo erro) |"
-            echo "| Proxy /api/health | $(curl -s -o /dev/null -w '%{http_code}' -m 20 https://essenciadocuidar.netlify.app/api/health || echo erro) |"
-            echo "| Backend /api/health | $(curl -s -o /dev/null -w '%{http_code}' -m 20 https://essencia-backend.onrender.com/api/health || echo erro) |"
+            echo "| Site ecuidar (HTTP) | $(curl -s -o /dev/null -w '%{http_code}' -m 20 https://ecuidar.netlify.app/ || echo erro) |"
+            echo "| Proxy /api/health (ecuidar) | $(curl -s -o /dev/null -w '%{http_code}' -m 20 https://ecuidar.netlify.app/api/health || echo erro) |"
+            echo "| Site essenciadocuidar (HTTP) | $(curl -s -o /dev/null -w '%{http_code}' -m 20 https://essenciadocuidar.netlify.app/ || echo erro) |"
+            echo "| Backend /api/health | $(curl -s -o /dev/null -w '%{http_code}' -m 20 https://essencia-backend-o2mw.onrender.com/api/health || echo erro) |"
           } >> "$GITHUB_STEP_SUMMARY"
