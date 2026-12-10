@@ -656,5 +656,16 @@
     "statusCancelado": "Cancelado",
     "precoValor": "R$ {{valor}}",
     "semCatalogo": "Todavía no hay guardias publicados — vuelve pronto."
+  },
+  "errors": {
+    "network": "Sin conexión con el servidor. Verifique su internet e inténtelo de nuevo.",
+    "timeout": "El servidor tardó demasiado en responder. Inténtelo de nuevo.",
+    "serverUnavailable": "El servidor se está despertando (plan gratuito). Espere unos segundos e inténtelo de nuevo.",
+    "serverError": "Error en el servidor. Ya avisamos a nuestro equipo: inténtelo de nuevo en un momento.",
+    "unauthorized": "Su sesión expiró. Vuelva a iniciar sesión.",
+    "forbidden": "No tiene permiso para esta acción.",
+    "notFound": "No encontramos lo que busca.",
+    "tooManyRequests": "Demasiadas solicitudes. Espere un momento e inténtelo de nuevo.",
+    "unexpected": "Algo salió mal. Inténtelo de nuevo."
   }
 }

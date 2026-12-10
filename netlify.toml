@@ -23,6 +23,21 @@
   # NPM_CONFIG_FLAGS = "--no-audit --no-fund"  # build mais rápido
 
 # --------------------------------------------------------------------------
+# 0) EDGE FUNCTION — proxy da API com retry (o Render free hiberna e devolve
+#    502; esta função insiste até o backend responder).
+#
+#    Edge functions rodam ANTES das regras de redirect, então este proxy
+#    com retry substitui o [[redirects]] de /api/* abaixo.
+# --------------------------------------------------------------------------
+[[edge_functions]]
+  path     = "/api/*"
+  function = "api-proxy"
+
+[[edge_functions]]
+  path     = "/uploads/*"
+  function = "api-proxy"
+
+# --------------------------------------------------------------------------
 # 1) PROXY DO BACKEND (DEVE vir ANTES do catch-all — Netlify avalia de
 #    cima pra baixo e o /* engoliria tudo se viesse primeiro)
 # --------------------------------------------------------------------------
