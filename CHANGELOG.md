@@ -1,4 +1,13 @@
-## [1.5.0] — 2026-12-10 — Cadastro não finaliza: o 502 do Render hibernado
+# Changelog
+
+Histórico das mudanças do projeto `Essência do Cuidar`.
+
+Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/),
+versionamento [SemVer](https://semver.org/lang/pt-BR/).
+
+---
+
+## [1.7.0] — 2026-12-10 — Cadastro não finaliza: o 502 do Render hibernado
 
 ### Corrigido — "Criar conta" devolvia 502
 
@@ -49,17 +58,6 @@
 - `scripts/signup-flow-check.py` — jornada de cadastro no navegador: 15/15
 - vitest 224 testes / 19 arquivos · `tsc --noEmit` 0 erros · `vite build` OK
 - `backend/tests/i18n-dicionario.test.js` — 6/6 com a nova seção `errors`
-
----
-
-# Changelog
-
-Histórico das mudanças do projeto `Essência do Cuidar`.
-
-Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/),
-versionamento [SemVer](https://semver.org/lang/pt-BR/).
-
----
 
 ## [1.6.3] — 2026-11-25 — Smoke Netfly contra destino real (`--netfly-url`)
 
